@@ -41,6 +41,7 @@ Thumbs.db
 .env.development
 .env.production
 python/.env
+!python/.env.example
 
 # Logs
 *.log

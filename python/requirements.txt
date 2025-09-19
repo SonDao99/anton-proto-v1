@@ -1,5 +1,20 @@
-fastapi==0.115.*
-uvicorn==0.30.*
-pywinauto==0.6.*
-langgraph==0.2.*
-pydantic==2.*
+# --- API server ---
+fastapi
+uvicorn[standard]
+
+# --- Settings / config ---
+pydantic>=2
+pydantic-settings
+python-dotenv
+
+# --- Agent runtime ---
+langgraph
+langchain
+
+# --- LLM provider integrations ---
+langchain-openai
+langchain-anthropic
+langchain-google-genai
+
+# --- Windows UI Automation ---
+pywinauto

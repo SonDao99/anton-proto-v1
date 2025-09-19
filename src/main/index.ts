@@ -20,7 +20,7 @@ function startPython() {
   const winVenv = join(pyDir, '.venv', 'Scripts', 'python.exe')
   const nixVenv = join(pyDir, '.venv', 'bin', 'python')
 
-  let interpreter = existsSync(winVenv) ? winVenv : (existsSync(nixVenv) ? nixVenv : null)
+  let interpreter = existsSync(winVenv) ? winVenv : existsSync(nixVenv) ? nixVenv : null
   if (!interpreter) {
     // fallback to generic python if no venv found (last resort)
     interpreter = process.platform === 'win32' ? 'python' : 'python3'
@@ -54,7 +54,7 @@ function createWindow(): void {
       sandbox: false,
       webSecurity: true,
       webviewTag: false,
-      devTools: true,
+      devTools: true
     }
   })
 
@@ -92,7 +92,12 @@ electron.app.whenReady().then(async () => {
   // IPC test
   electron.ipcMain.on('ping', (event) => {
     // Validate sender to prevent unauthorized access
-    if (event.senderFrame && (event.senderFrame.url.startsWith('file://') || (!electron.app.isPackaged && event.senderFrame.url.startsWith(process.env['ELECTRON_RENDERER_URL'] || '')))) {
+    if (
+      event.senderFrame &&
+      (event.senderFrame.url.startsWith('file://') ||
+        (!electron.app.isPackaged &&
+          event.senderFrame.url.startsWith(process.env['ELECTRON_RENDERER_URL'] || '')))
+    ) {
       console.log('pong')
     } else {
       console.warn('Unauthorized IPC ping attempt')
@@ -119,7 +124,9 @@ electron.app.on('window-all-closed', () => {
 })
 
 electron.app.on('before-quit', () => {
-  try { pyProc?.kill() } catch {}
+  try {
+    pyProc?.kill()
+  } catch {}
 })
 
 // In this file you can include the rest of your electron.app's specific main process

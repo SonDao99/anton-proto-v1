@@ -1,49 +1,54 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
-from .automation import click_at, type_text, focus_by_title
-from .agent import run_agent
 
-app = FastAPI()
+# Import configuration first to ensure .env is loaded
+from .core.config import settings
+
+# Import routers
+from .api.agent import router as agent_router
+
+# Create FastAPI app
+app = FastAPI(
+    title="Anton AI Agent",
+    description="AI-powered UI automation agent",
+    version="1.0.0",
+)
 
 # Add CORS middleware
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # Allows all origins
+    allow_origins=["*"],  # Configure as needed for production
     allow_credentials=True,
-    allow_methods=["*"],  # Allows all methods
-    allow_headers=["*"],  # Allows all headers
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
-class ClickBody(BaseModel):
-    x: int
-    y: int
+# Include routers
+app.include_router(agent_router, prefix="/agent", tags=["agent"])
 
-class TypeBody(BaseModel):
-    text: str
 
-class FocusBody(BaseModel):
-    title: str
+@app.get("/")
+async def root():
+    """Root endpoint"""
+    return {
+        "message": "Anton AI Agent API - AI-Driven UI Automation",
+        "version": "1.0.0",
+        "ai_provider": settings.ai_provider,
+        "description": "Send natural language commands to /agent/run for AI-powered automation",
+    }
 
-class AgentBody(BaseModel):
-    message: str
 
 @app.get("/health")
-def health():
-    return {"ok": True}
+async def health_check():
+    """Overall health check"""
+    return {
+        "status": "healthy",
+        "ai_provider": settings.ai_provider,
+        "endpoints": ["/agent/run", "/agent/health"],
+    }
 
-@app.post("/ui/click")
-def ui_click(body: ClickBody):
-    return {"ok": click_at(body.x, body.y)}
 
-@app.post("/ui/type")
-def ui_type(body: TypeBody):
-    return {"ok": type_text(body.text)}
+if __name__ == "__main__":
+    import uvicorn
 
-@app.post("/ui/focus")
-def ui_focus(body: FocusBody):
-    return {"ok": focus_by_title(body.title)}
-
-@app.post("/agent/run")
-def agent_run(body: AgentBody):
-    return run_agent(body.message)
+    uvicorn.run(app, host="127.0.0.1", port=3100)
