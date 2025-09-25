@@ -3,7 +3,7 @@ from typing import Dict, Any, List, Optional, TypedDict, Annotated
 
 from langgraph.graph import StateGraph, END
 from langgraph.prebuilt import ToolNode
-from langchain_core.messages import HumanMessage, AIMessage, ToolMessage, BaseMessage
+from langchain_core.messages import HumanMessage, AIMessage, ToolMessage, BaseMessage, SystemMessage
 from langgraph.graph.message import add_messages
 from langgraph.checkpoint.memory import MemorySaver
 
@@ -51,8 +51,127 @@ def _content_to_str_any(msg: Any) -> str:
         except Exception:
             return str(msg)
 
+def _compact_tool_content(name: str, content: str) -> str:
+    """Compact large tool outputs to keep tokens small."""
+    try:
+        if name in ("ui_inspect", "ui_inspect_compact", "ui_inspect_foreground"):
+            data = json.loads(content)
+            title = data.get("window_title")
+            outline = data.get("outline") or []
+            count = data.get("count")
+            header = f'[{name}] title="{title}"'
+            if isinstance(count, int):
+                header += f" count={count}"
+            if isinstance(outline, list) and outline:
+                lines = outline[:120]
+                return header + "\n" + "\n".join(lines)
+            text = data.get("text")
+            if isinstance(text, str) and text:
+                return header + "\n" + text[:600]
+    except Exception:
+        pass
+    return (content or "")[:600]
+
+def _summarize_messages_for_llm(messages: List[BaseMessage]) -> List[BaseMessage]:
+    """
+    Heuristically compress older conversation:
+    - Keep the last K messages verbatim.
+    - Summarize everything before that into a single SystemMessage.
+    - Compact large ToolMessages (e.g., ui_inspect) regardless of position.
+    """
+    # Late import to avoid cyclic import at module import time
+    try:
+        from .core.config import settings  # type: ignore
+    except Exception:
+        # If settings unavailable, no summarization
+        return messages
+
+    try:
+        if not getattr(settings, "history_summary_enabled", True):
+            return messages
+
+        keep = int(getattr(settings, "history_summary_keep_messages", 20) or 20)
+        max_chars = int(getattr(settings, "history_summary_max_chars", 2000) or 2000)
+        compact_inspect = bool(getattr(settings, "history_summary_inspect_compact", True))
+
+        msgs = list(messages or [])
+        n = len(msgs)
+        if n <= keep:
+            if compact_inspect:
+                out: List[BaseMessage] = []
+                for m in msgs:
+                    if isinstance(m, ToolMessage):
+                        name = getattr(m, "name", "tool") or "tool"
+                        content = str(getattr(m, "content", "") or "")
+                        if name in ("ui_inspect", "ui_inspect_compact", "ui_inspect_foreground") and content:
+                            content = _compact_tool_content(name, content)
+                            out.append(ToolMessage(content=content, name=name, tool_call_id=getattr(m, "tool_call_id", None)))
+                        else:
+                            out.append(m)
+                    else:
+                        out.append(m)
+                return out
+            return msgs
+
+        tail = msgs[-keep:]
+        prefix = msgs[:-keep]
+
+        parts: List[str] = []
+        for m in prefix:
+            try:
+                if isinstance(m, HumanMessage):
+                    txt = _content_to_str_any(m).strip()
+                    if txt:
+                        parts.append(f"- user: {txt[:200]}")
+                elif isinstance(m, AIMessage):
+                    txt = _content_to_str_any(m).strip()
+                    if txt:
+                        parts.append(f"- assistant: {txt[:200]}")
+                elif isinstance(m, ToolMessage):
+                    name = getattr(m, "name", "tool") or "tool"
+                    content = str(getattr(m, "content", "") or "")
+                    if compact_inspect:
+                        content = _compact_tool_content(name, content)
+                    parts.append(f"- tool[{name}]: {content[:200]}")
+                else:
+                    txt = str(getattr(m, "content", "") or "")
+                    if txt:
+                        parts.append(f"- note: {txt[:200]}")
+            except Exception:
+                continue
+
+        summary_text = "Summary of prior context:\n" + "\n".join(parts)
+        if len(summary_text) > max_chars:
+            summary_text = summary_text[: max(0, max_chars - 100)] + "\n...[truncated]"
+
+        summarized_msgs: List[BaseMessage] = [SystemMessage(content=summary_text)]
+
+        out_tail: List[BaseMessage] = []
+        for m in tail:
+            if isinstance(m, ToolMessage) and compact_inspect:
+                name = getattr(m, "name", "tool") or "tool"
+                content = str(getattr(m, "content", "") or "")
+                if name in ("ui_inspect", "ui_inspect_compact", "ui_inspect_foreground") and content:
+                    content = _compact_tool_content(name, content)
+                    out_tail.append(ToolMessage(content=content, name=name, tool_call_id=getattr(m, "tool_call_id", None)))
+                else:
+                    out_tail.append(m)
+            else:
+                out_tail.append(m)
+
+        summarized_msgs.extend(out_tail)
+        return summarized_msgs
+    except Exception:
+        return messages
+
 
 def model_node(state: AgentState) -> AgentState:
+    # Summarize/compact history before invoking the LLM
+    try:
+        msgs = state.get("messages", [])
+        state["messages"] = _summarize_messages_for_llm(msgs)
+    except Exception:
+        pass
     model_spec = get_default_model_spec()
     llm = make_llm(model_spec)
     llm_with_tools = llm.bind_tools(TOOLS)
@@ -61,6 +180,62 @@ def model_node(state: AgentState) -> AgentState:
     ai_response = llm_with_tools.invoke(state["messages"])
     ai_text = _content_to_str_any(ai_response)
     raw_tool_calls = getattr(ai_response, "tool_calls", None) or []
+
+    # If the user turn appears to be small talk (e.g., "hi"), do not execute any tools.
+    # Strip provider-emitted tool calls (e.g., ui_inspect_foreground) and ensure a brief text reply.
+    try:
+        def _last_human_text(msgs):
+            try:
+                for m in reversed(msgs or []):
+                    if isinstance(m, HumanMessage):
+                        return _content_to_str_any(m)
+            except Exception:
+                pass
+            return ""
+        def _is_smalltalk(s: str) -> bool:
+            t = (s or "").strip().lower()
+            if not t:
+                return False
+            greetings = (
+                "hi", "hello", "hey", "yo", "sup",
+                "good morning", "good afternoon", "good evening",
+                "thanks", "thank you"
+            )
+            if any(t == g or t.startswith(g + " ") or t.endswith(" " + g) or t == g + "!" for g in greetings):
+                return True
+            words = t.split()
+            if len(words) <= 4 and not any(v in t for v in ("open", "click", "type", "focus", "launch", "start", "search", "go to", "navigate")):
+                return True
+            return False
+        last_user = _last_human_text(state.get("messages", []))
+        if _is_smalltalk(last_user):
+            raw_tool_calls = []
+            if not (isinstance(ai_text, str) and ai_text.strip()):
+                ai_text = "Hello! How can I help you with your desktop?"
+            ai_response = AIMessage(content=ai_text, tool_calls=[])
+    except Exception:
+        # Non-fatal: if classification fails, proceed normally
+        pass
+
+    # Debug: log tool call summary for this model step
+    try:
+        names = []
+        for tc in (raw_tool_calls if isinstance(raw_tool_calls, list) else []):
+            try:
+                n = getattr(tc, "name", None)
+                if n is None and isinstance(tc, dict):
+                    n = tc.get("name")
+                names.append(str(n))
+            except Exception:
+                continue
+        print(
+            "[graph.model_node] tool_calls="
+            f"{len(raw_tool_calls) if isinstance(raw_tool_calls, list) else 0} "
+            f"names={names} ai_text_present={bool(str(ai_text).strip())}",
+            flush=True,
+        )
+    except Exception:
+        pass
 
     # If the model requested tools but provided no narration text,
     # emit a brief assistant message BEFORE the provider AIMessage.
@@ -92,6 +267,7 @@ def model_node(state: AgentState) -> AgentState:
                 tool_calls=raw_tool_calls if isinstance(raw_tool_calls, list) else [],
             )
         )
+
 
     # If no tool calls, decide assistant_text:
     # - Prefer actual ai_text if present
@@ -153,6 +329,10 @@ def build_langgraph(max_steps: int = 4):
             return False
 
         if last_ai is None or not _has_tool_calls(last_ai):
+            try:
+                print("[graph.router] last_ai_has_calls=False -> end", flush=True)
+            except Exception:
+                pass
             return "end"
 
         # Count ToolMessage instances since the most recent HumanMessage
@@ -163,7 +343,16 @@ def build_langgraph(max_steps: int = 4):
             if isinstance(m, ToolMessage):
                 count_since_human += 1
 
-        return "tools" if count_since_human < max_steps else "end"
+        decision = "tools" if count_since_human < max_steps else "end"
+        try:
+            print(
+                "[graph.router] last_ai_has_calls=True "
+                f"count_since_human={count_since_human} max_steps={max_steps} -> {decision}",
+                flush=True,
+            )
+        except Exception:
+            pass
+        return decision
 
     g = StateGraph(AgentState)
     g.add_node("model", model_node)

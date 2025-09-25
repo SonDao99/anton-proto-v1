@@ -1,12 +1,12 @@
 import os
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from pydantic import Field
+from pydantic import Field, AliasChoices
 from typing import Optional
 
 
 class Settings(BaseSettings):
     # AI Provider Configuration
-    ai_provider: str = Field(default="openai", description="AI provider to use")
+    ai_provider: str = Field(default="google", description="AI provider to use")
 
     # OpenAI Configuration
     openai_api_key: Optional[str] = Field(default=None, description="OpenAI API key")
@@ -17,13 +17,15 @@ class Settings(BaseSettings):
         default=None, description="Anthropic API key"
     )
     claude_model: str = Field(
-        default="claude-3-sonnet-20240229", description="Claude model to use"
+        default="claude-3-5-haiku-latest", description="Claude model to use"
     )
 
     # Gemini Configuration
     google_api_key: Optional[str] = Field(default=None, description="Google API key")
     gemini_model: str = Field(
-        default="gemini-2.5-flash-lite", description="Gemini model to use"
+        default="gemini-2.5-pro",
+        description="Gemini model to use",
+        validation_alias=AliasChoices("GEMINI_MODEL", "GOOGLE_API_MODEL", "google_api_model"),
     )
 
     # Agent Configuration
@@ -33,18 +35,53 @@ class Settings(BaseSettings):
     # UI Automation Configuration
     ui_timeout: float = Field(default=5.0, description="Timeout for UI operations")
     max_ui_depth: int = Field(
-        default=3, description="Maximum depth for UI tree traversal"
+        default=10, description="Maximum depth for UI tree traversal"
     )
     max_ui_nodes: int = Field(
-        default=150, description="Maximum nodes to return from UI inspection"
+        default=1000, description="Maximum nodes to return from UI inspection"
     )
     safe_mode: bool = Field(
         default=False,
         description="Block potentially dangerous key sequences (e.g., Alt+F4)",
     )
 
+    # Action settling / Condition-based waits
+    wait_for_idle_after_actions: bool = Field(
+        default=True,
+        description="After UI actions (focus/click/type), wait until the active window's process CPU usage is idle via pywinauto Application.wait_cpu_usage_lower before proceeding.",
+    )
+    idle_cpu_threshold: int = Field(
+        default=7,
+        description="Process CPU usage threshold (percent) considered idle for wait_cpu_usage_lower.",
+    )
+    idle_wait_timeout: float = Field(
+        default=5.0,
+        description="Max seconds to wait for process CPU to become idle after actions.",
+    )
+    send_keys_pause: float = Field(
+        default=0.05,
+        description="Optional pause (seconds) between keys for pywinauto.keyboard.send_keys to improve reliability.",
+    )
+
+    # Conversation History / Summarization
+    history_summary_enabled: bool = Field(
+        default=True, description="Summarize older conversation turns before LLM calls"
+    )
+    history_summary_keep_messages: int = Field(
+        default=20, description="Keep at most this many most-recent messages verbatim"
+    )
+    history_summary_max_chars: int = Field(
+        default=2000, description="Max characters for auto-generated summary chunk"
+    )
+    history_summary_inspect_compact: bool = Field(
+        default=True, description="Force compact content for ui_inspect ToolMessages in history"
+    )
+
     model_config = SettingsConfigDict(
-        env_file=".env", env_file_encoding="utf-8", case_sensitive=False
+        env_file=".env",
+        env_file_encoding="utf-8",
+        case_sensitive=False,
+        extra="ignore",
     )
 
 

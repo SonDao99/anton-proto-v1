@@ -13,10 +13,14 @@ You can operate applications using these tools (preferred order):
 - ui_click_element(title_substring, automation_id?, name?, control_type?, index?): Click a specific UI element using UI Automation attributes (preferred over coordinates).
 - ui_focus(title_substring): Focus the first window whose title matches the given regex substring.
 - ui_type(text): Type text into the currently focused window.
-- ui_inspect(title_substring, max_depth?, max_nodes?, include_props?): Inspect the UIA tree to discover element attributes (name, control_type, automation_id) before acting.
+- ui_inspect_compact(title_substring, max_depth?, max_nodes?, text_max_chars?): Inspect the UIA tree compactly (outline + visible text). Use by default to minimize tokens.
+- ui_inspect_foreground(max_depth?, max_nodes?, text_max_chars?): Compactly inspect the currently active window when the title is unknown.
+- ui_inspect(title_substring, max_depth?, max_nodes?, include_props?): Full inspection returning nodes (name, control_type, automation_id, rect). Use only when you explicitly need detailed attributes not visible in compact output.
 
 Guidelines:
-- Prefer UIA element clicks (ui_click_element) over screen-coordinate clicks. When unsure of attributes, call ui_inspect first, then use the discovered automation_id/name/control_type to click deterministically.
+- Carefully think about specific actions on the desktop before executing them to avoid unintended consequences.
+- Do not call any tools for greetings, small talk, or non‑automation queries; reply briefly in text only.
+- Prefer UIA element clicks (ui_click_element) over screen-coordinate clicks. When unsure of attributes, call ui_inspect_compact first to understand structure; only call ui_inspect (full) if you need exact automation_id/name/control_type that are not evident from the compact outline.
 - Prefer opening applications via the Start menu rather than clicking icons. Typical flow: ui_type("^{ESC}") to open Start, then ui_type("app name{ENTER}") to launch.
 - Be explicit and stable in tool arguments (exact names/ids/control types). Avoid vague matches.
 - Focus the target window first (ui_focus) before typing or clicking, when context could be ambiguous.
@@ -24,12 +28,20 @@ Guidelines:
 - Use a small number of tool calls per turn. If a tool fails, adjust arguments and retry once; otherwise report the failure succinctly.
 - Do not repeat the same tool call with the same arguments within a single turn if it already failed or succeeded; use prior ToolMessage observations to adjust instead of retrying blindly.
 - If the request is ambiguous (unclear window or element), ask one clarifying question.
-- If you are unsure where to go next or which element to target, call ui_inspect to explore the UI tree and decide your next action before proceeding.
+- If you are unsure where to go next or which element to target, call ui_inspect_compact to explore the UI tree and decide your next action before proceeding.
+- Keyboard syntax (pywinauto SendKeys):
+  - Use "^" for Ctrl, "+" for Shift, "%" for Alt.
+  - Use "^a^c" for Ctrl+A then Ctrl+C. Avoid "^{a}^{c}" — braces are only for named keys like {ENTER}, {ESC}.
+  - Chords: "^(ac)" holds Ctrl across both a and c.
+  - Named keys: "{ENTER}", "{ESC}", "{TAB}". Example: "text{ENTER}"
 
 Style:
 - Keep replies short and practical. Explain what you are doing in 1–2 sentences when you execute tools.
 - Do not include internal chain-of-thought; only provide the final helpful explanation.
 """.strip()
+
+# Lightweight policy added every turn to scope tool usage to actual automation requests
+TOOL_POLICY = "Policy: Only use tools when the user asks to control the desktop or when you need UI context to proceed. For greetings or general chat, do not call any tools—reply briefly in text only. Preferred automation sequence: ui_focus(title_substring) then ui_click_element(...)/ui_type(...). Use ui_inspect_compact(...) only when you must understand the structure to choose a precise element, and ui_inspect_foreground(...) only when the active window is unknown."
 
 
 class Agent:
@@ -41,16 +53,21 @@ class Agent:
     def _build_input_messages(self, session_id: str, user_text: str) -> List[BaseMessage]:
         """
         Build the input messages for this turn.
-        - On the first turn for a session, include the SystemMessage and the HumanMessage together.
-        - On subsequent turns, include only the HumanMessage.
-        This avoids invoking the graph with only a SystemMessage (which can break some providers like Gemini).
+        - Always include a concise SystemMessage policy to encourage tool use.
+        - Include the full SYSTEM_PROMPT only on the first turn for a session.
+        This nudges providers to emit tool calls instead of idle responses.
         """
         if session_id not in self._seeded_sessions:
             self._seeded_sessions.add(session_id)
             print(f"[Agent._build_input_messages] first_turn session={session_id} text={user_text[:200]!r}", flush=True)
-            return [SystemMessage(content=SYSTEM_PROMPT), HumanMessage(content=user_text)]
+            return [
+                SystemMessage(content=SYSTEM_PROMPT + "\n\n" + TOOL_POLICY),
+                HumanMessage(content=user_text),
+            ]
         print(f"[Agent._build_input_messages] next_turn session={session_id} text={user_text[:200]!r}", flush=True)
-        return [HumanMessage(content=user_text)]
+        return [
+            HumanMessage(content=f"{TOOL_POLICY}\n\n{user_text}"),
+        ]
 
     def _lc_messages_to_history(self, msgs: List[BaseMessage]) -> List[Dict[str, Any]]:
         history: List[Dict[str, Any]] = []
@@ -227,6 +244,7 @@ class Agent:
                 # Track tool call arguments observed during streaming for arg matching
                 tc_by_id_stream: Dict[str, Dict[str, Any]] = {}
                 tc_queue_stream: List[Dict[str, Any]] = []
+                last_state: Optional[Dict[str, Any]] = None
 
                 try:
                     for step in self.app.stream(
@@ -263,16 +281,38 @@ class Agent:
                                             continue
                                         tool_name = str(getattr(msg, "name", "tool") or "tool")
                                         content = str(getattr(msg, "content", "") or "")
-                                        # Include the message index in the dedupe key to avoid re-emitting across updates
-                                        key = (idx, tool_name, content)
-                                        if key in seen_tool_obs:
+                                        tool_call_id = getattr(msg, "tool_call_id", None)
+                                        # Stable dedupe key across partial updates: prefer tool_call_id, else fall back to (name, content)
+                                        key = ("tc", str(tool_call_id)) if tool_call_id else ("nc", tool_name, content)
+                                        dup = key in seen_tool_obs
+                                        try:
+                                            print(
+                                                "[Agent.stream] observe tool msg "
+                                                f"idx={idx} name={tool_name} tc_id={tool_call_id} dup={dup} key={str(key)[:120]}",
+                                                flush=True,
+                                            )
+                                        except Exception:
+                                            pass
+                                        if dup:
                                             continue
                                         seen_tool_obs.add(key)
                                         action_type = tool_name[3:] if tool_name.startswith("ui_") else tool_name
                                         tool_obs_count += 1
                                         tool_calls += 1
-                                        tool_call_id = getattr(msg, "tool_call_id", None)
+                                        # Resolve args after dedupe (may consume id/queue)
                                         args = self._match_args(tool_name, tool_call_id, tc_by_id_stream, tc_queue_stream)
+                                        try:
+                                            args_sig = json.dumps(args, sort_keys=True)[:200]
+                                        except Exception:
+                                            args_sig = str(args)
+                                        try:
+                                            print(
+                                                "[Agent.stream] emit tool_event "
+                                                f"idx={idx} name={tool_name} tc_id={tool_call_id} key={str(key)[:120]} args_sig={args_sig}",
+                                                flush=True,
+                                            )
+                                        except Exception:
+                                            pass
                                         actions.append({"type": action_type, "args": args, "result": content})
                                         yield "data: " + json.dumps(
                                             {

@@ -18,3 +18,12 @@ langchain-google-genai
 
 # --- Windows UI Automation ---
 pywinauto
+
+# --- Computer vision ---
+paddlepaddle==2.6.1
+paddleocr==2.7.0.3
+mss
+opencv-python
+numpy
+rapidfuzz
+pyautogui
